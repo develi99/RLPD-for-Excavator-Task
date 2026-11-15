@@ -47,6 +47,44 @@ import random
 import pickle
 import os
 
+def sample_demo_filenames(folder, n_samples, seed=None):
+    """
+    Gibt eine zufällige Auswahl an Demo-Dateinamen zurück (ohne sie zu laden).
+
+    Args:
+        folder (str): Ordner mit den Pickle-Dateien
+        n_samples (int): Anzahl der zu samplenden Demos
+        seed (int, optional): Random-Seed
+
+    Returns:
+        List[str]: Liste der Dateinamen
+    """
+    if seed is not None:
+        random.seed(seed)
+
+    # Mix aus positiven und negativen Demos
+    pos_files = positive_files
+    neg_files = negative_files
+
+    total = len(pos_files) + len(neg_files)
+    pos_ratio = len(pos_files) / total
+
+    n_pos = round(n_samples * pos_ratio)
+    n_neg = n_samples - n_pos
+
+    n_pos = min(n_pos, len(pos_files))
+    n_neg = min(n_neg, len(neg_files))
+
+    sampled_pos = random.sample(pos_files, n_pos)
+    sampled_neg = random.sample(neg_files, n_neg)
+
+    sampled_files = sampled_pos + sampled_neg
+    random.shuffle(sampled_files)
+
+    # Gib nur Dateinamen zurück, nicht geladen
+    return [os.path.join(folder, f) for f in sampled_files]
+
+
 def sample_loaded_pkls(folder, n_samples, seed=None):
 
     if seed is not None:

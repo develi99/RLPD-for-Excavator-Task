@@ -131,7 +131,7 @@ dmypy.json
 # wandb
 wandb
 MUJOCO_LOG.TXT
-
+val_images
 
 # own
 /training_runs
@@ -140,3 +140,6 @@ MUJOCO_LOG.TXT
 train_excuvator.py
 
 OtherFiles
+
+checkpoints
+uv.lock

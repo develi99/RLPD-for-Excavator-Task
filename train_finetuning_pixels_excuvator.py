@@ -13,7 +13,7 @@ from flax.core import unfreeze
 from rlpd.data.replay_buffer_sample import ReplayBufferSample
 from rlpd.data.memory_efficient_replay_buffer_sample import MemoryEfficientReplayBufferSample
 from rlpd.data.replay_buffer_pretrained import FeatureReplayBufferSample
-
+import jax
 try:
     from flax.training import checkpoints
 except:
@@ -37,6 +37,7 @@ from rlpd.wrappers.frame_stack import FrameStack
 from configs.rlpd_pixels_config import get_config
 
 from rlpd.networks.encoders import ResNet18Encoder
+import gc
 
 
 FLAGS = flags.FLAGS
@@ -45,7 +46,7 @@ flags.DEFINE_string("project_name", "rlpd_pixels", "wandb project name.")
 flags.DEFINE_string("name", "rlpdrun", "wandb run name.")
 flags.DEFINE_integer("agxreward", 1, "Update to data ratio.")
 flags.DEFINE_string("env_name", "AgxCave-Rock-Capturing-Vision-v0", "D4rl dataset name.")
-flags.DEFINE_string("demo_dir", "../offline2online_praktikum_ws2526/demonstrations_downscaled_reseted_env/", "Directory containing demonstration pickles.")
+flags.DEFINE_string("demo_dir", "/home/elias/Masterstudium/DeepLearningRobotics/offline2online_praktikum_ws2526/demonstrations_downscaled_reseted_env/", "Directory containing demonstration pickles.")
 
 flags.DEFINE_string(
     "dataset_level", "expert", "Dataset level (e.g., random, expert, etc.)."
@@ -151,7 +152,7 @@ def main(_):
         )
 
     if FLAGS.pretrained:
-        encoder = ResNet18Encoder(train=False)
+        encoder = ResNet18Encoder(layer_name="layer3", pretrained=FLAGS.pretrained, image_size=FLAGS.image_size)
     else:
         encoder = None
 
@@ -192,8 +193,9 @@ def main(_):
     if FLAGS.memory_efficient_replay_buffer:
         if FLAGS.pretrained:
             replay_buffer = FeatureReplayBufferSample(
-                ds["observations"][0], ds["actions"][0], replay_buffer_size
+                ds["observations"][0], ds["actions"][0], replay_buffer_size, encode_batch_size=128
             )
+            replay_buffer.set_encoder(encoder)
         else:
             replay_buffer = MemoryEfficientReplayBufferSample(
                 ds["observations"][0], ds["actions"][0], replay_buffer_size
@@ -247,7 +249,7 @@ def main(_):
 
     observation, _ = env.reset(seed=FLAGS.seed)
     done = False
-    observation = convert_obs_pixel(observation, encoder)
+    # observation = convert_obs_pixel(observation, encoder, pending=FLAGS.pretrained)
     for i in tqdm.tqdm(
         range(1, FLAGS.max_steps // action_repeat + 1),
         smoothing=0.1,
@@ -262,14 +264,13 @@ def main(_):
             #     k: np.expand_dims(v, axis=0)
             #     for k, v in observation.items()
             # }
-
-            action, agent = agent.sample_actions(observation)
+            action, agent = agent.sample_actions(convert_obs_pixel(observation, encoder, pending=False))
             
             action = action
             action = np.clip(action, -1.0, 1.0)
 
         next_obs, reward, terminated, truncated, info = env.step([action[0]*2, action[1]*2 ,action[2]*2 ,0 ,0]) # upscaling because of normalization
-        next_obs = convert_obs_pixel(next_obs, encoder)
+        # next_obs = convert_obs_pixel(next_obs, encoder, pending=FLAGS.pretrained)
 
         done = terminated or truncated
 
@@ -280,12 +281,12 @@ def main(_):
 
         replay_buffer.insert(
             dict(
-                observations=observation,
+                observations=convert_obs_pixel(observation, encoder, pending=FLAGS.pretrained),
                 actions=action,
                 rewards=reward,
                 masks=mask,
                 dones=done,
-                next_observations=next_obs,
+                next_observations=convert_obs_pixel(next_obs, encoder, pending=FLAGS.pretrained),
             )
         )
         observation = next_obs
@@ -293,7 +294,7 @@ def main(_):
         if done:
             observation, _ = env.reset(seed=FLAGS.seed)
             done = False
-            observation = convert_obs_pixel(observation, encoder)
+            # observation = convert_obs_pixel(observation, encoder, pending=FLAGS.pretrained)
             # for k, v in info["episode"].items():
             #     decode = {"r": "return", "l": "length", "t": "time"}
             #     wandb.log({f"training/{decode[k]}": v}, step=i * action_repeat)

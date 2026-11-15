@@ -18,7 +18,7 @@ from rlpd.networks.encoders.d4pg_encoder import ResNet18Encoder
 from tqdm import tqdm
 import jax.numpy as jnp
 
-from stratified_sampling import n_samples_from_percent, sample_loaded_pkls
+from stratified_sampling import n_samples_from_percent, sample_loaded_pkls, sample_demo_filenames
 
 def set_global_seed(seed: int):
     # Python RNG
@@ -174,155 +174,84 @@ def demos_to_pixel_dataset(demos, num_stack=3, img_size=64, reward=0):
     return dataset
 
 
-def demos_to_feature_dataset(
-    demos,
-    encoder_def,
-    img_size,
-    reward,
-    encoder_batch_size=64,
-):
 
-    obs, actions, rewards, terminals, next_obs = [], [], [], [], []
+# RAM efficient implementation, due to higher pictures dimensions
+import gc
+def process_demo_files_iterative(folder, file_list, encoder, img_size, reward, encoder_batch_size=256):
+    """
+    Iterative Verarbeitung von Demo-Pickles mit ResNet18 Encoder (torchvision).
+    Output:
+        observations: list of dicts {'pixels': ..., 'state': ...}
+        next_observations: list of dicts {'pixels': ..., 'state': ...}
+    """
 
-    # --------------------------------------------------
-    # Encoder einmal initialisieren
-    # --------------------------------------------------
+    observations = []
+    next_observations = []
+    actions_list = []
+    rewards_list = []
+    dones_list = []
+    masks_list = []
 
-    rng = jax.random.PRNGKey(0)
+    # Helper: GPU-Batch-Encoding
+    def encode_batch(batch_frames):
+        device = encoder.device
+        batch_tensors = torch.stack([encoder.transform(f).to(device) for f in batch_frames], dim=0)
+        with torch.no_grad():
+            f = encoder.forward_batch(batch_tensors)
 
-    first_frame = demos[0][0]["rgb_cabine"]
-    first_frame = cv2.resize(first_frame, (img_size, img_size))
-    x_input = np.expand_dims(first_frame.astype(np.float32) / 255.0, axis=0)
+        return f
 
-    encoder_variables = encoder_def.init(rng, x_input)
-
-    encoder_def.make_forward(encoder_variables)
-    forward_fn = encoder_def.forward
-
-    # --------------------------------------------------
-    # Helper: GPU SAFE Encoding
-    # --------------------------------------------------
-    def encode_chunks(x_np):
-
-        N = len(x_np)
-        feats = []
-
-        for i in range(0, N, encoder_batch_size):
-
-            chunk = x_np[i : i + encoder_batch_size]
-
-            # ---- PAD (verhindert JAX recompilation) ----
-            if len(chunk) < encoder_batch_size:
-                pad = encoder_batch_size - len(chunk)
-                chunk = np.pad(
-                    chunk,
-                    ((0, pad), (0, 0), (0, 0), (0, 0)),
-                    mode="edge",
-                )
-                padded = True
-            else:
-                padded = False
-
-            chunk = jnp.asarray(chunk)
-
-            f = forward_fn(chunk)
-            f = np.array(f)
-
-            if padded:
-                f = f[: len(chunk) - pad]
-
-            feats.append(f)
-
-        return np.concatenate(feats, axis=0)
-
-    # --------------------------------------------------
-    # Trajectories
-    # --------------------------------------------------
-    for traj in tqdm(demos, desc="Processing demos"):
+    for f_name in tqdm(file_list, desc="Processing demo files"):
+        path = os.path.join(folder, f_name)
+        with open(path, "rb") as f:
+            traj = pickle.load(f)  # Liste von Frames
 
         T = len(traj)
+        frames = [cv2.resize(traj[t]["rgb_cabine"], (img_size, img_size)).astype(np.float32)/255.0 for t in range(T)]
+        next_frames = frames[1:] + [frames[-1]]  # last frame wiederverwenden
 
-        frames = []
-        next_frames = []
+        # Encode in Batches
+        feats = []
+        next_feats = []
+        for i in range(0, T, encoder_batch_size):
+            feats.append(encode_batch(frames[i:i+encoder_batch_size]))
+            next_feats.append(encode_batch(next_frames[i:i+encoder_batch_size]))
+        feats = np.concatenate(feats, axis=0)
+        next_feats = np.concatenate(next_feats, axis=0)
 
+        # Iterativ in Dict-Format schreiben
         for t in range(T):
+            observations.append({
+                'pixels': feats[t],
+                'state': np.asarray(traj[t]["state"][:3])
+            })
+            next_observations.append({
+                'pixels': next_feats[t],
+                'state': np.asarray(
+                        traj[t + 1]["state"][:3] if t + 1 < T else traj[t]["state"][:3]
+                    )
+            })
+            actions_list.append(normalize_actions(50 * -traj[t]["action"][:3]))
+            rewards_list.append(calc_reward(traj[t], t==T-1, reward=reward))
+            dones_list.append(float(t==T-1))
+            masks_list.append(1.0 - float(t==T-1))
 
-            frame = cv2.resize(
-                traj[t]["rgb_cabine"], (img_size, img_size)
-            )
-
-            frames.append(frame.astype(np.float32) / 255.0)
-
-            if t + 1 < T:
-                next_frame = cv2.resize(
-                    traj[t + 1]["rgb_cabine"], (img_size, img_size)
-                )
-            else:
-                next_frame = frame
-
-            next_frames.append(next_frame.astype(np.float32) / 255.0)
-
-        x_batch = np.stack(frames, axis=0)
-        x_next_batch = np.stack(next_frames, axis=0)
-
-        # -------- GPU SAFE FEATURE EXTRACTION --------
-
-        feats_batch = encode_chunks(x_batch)
-        feats_next_batch = encode_chunks(x_next_batch)
-
-        # -------- Dataset bauen --------
-
-        for t in range(T):
-
-            obs.append(
-                dict(
-                    state=np.asarray(
-                        traj[t]["state"][:3], dtype=np.float32
-                    ),
-                    pixels=feats_batch[t],
-                )
-            )
-
-            next_obs.append(
-                dict(
-                    state=np.asarray(
-                        traj[t + 1]["state"][:3]
-                        if t + 1 < T
-                        else traj[t]["state"][:3],
-                        dtype=np.float32,
-                    ),
-                    pixels=feats_next_batch[t],
-                )
-            )
-
-            action = normalize_actions(
-                50 * -traj[t]["action"][:3]
-            )
-            actions.append(action)
-
-            rew = calc_reward(
-                traj[t], t == T - 1, reward=reward
-            )
-            rewards.append(rew)
-
-            terminals.append(float(t == T - 1))
+        # RAM schonen
+        gc.collect()
 
     dataset = dict(
-        observations=np.asarray(obs),
-        actions=np.asarray(actions, dtype=np.float32),
-        rewards=np.asarray(rewards, dtype=np.float32),
-        dones=np.asarray(terminals, dtype=np.float32),
-        next_observations=np.asarray(next_obs),
-        masks=1.0 - np.asarray(terminals, dtype=np.float32),
+        observations=observations,
+        next_observations=next_observations,
+        actions=np.asarray(actions_list, dtype=np.float32),
+        rewards=np.asarray(rewards_list, dtype=np.float32),
+        dones=np.asarray(dones_list, dtype=np.float32),
+        masks=np.asarray(masks_list, dtype=np.float32)
     )
 
     return dataset
 
 
-
-
-
-def make_agx_env(headless=True, render_mode=None, device="cpu", reward=1, env_name="AgxCave-Rock-Capturing-Vision-v0", agx_args=[]):
+def make_agx_env(headless=True, render_mode=None, device="cuda", reward=1, env_name="AgxCave-Rock-Capturing-Vision-v0", agx_args=[]):
 
     cfg = parse_env_cfg(
         env_name,
@@ -361,14 +290,16 @@ def make_agx_env_and_dataset(env_name, demo_dir, image_size=64, num_stack=3, pix
 
     # demos = load_demo_pickles(demo_dir)
     n = n_samples_from_percent(percent=percentage, total_size=110)
-    demos = sample_loaded_pkls(folder=demo_dir, n_samples=n, seed=seed)
     
     if pixel:
         if pretrain:
-            train_dataset = demos_to_feature_dataset(demos=demos, encoder_def=encoder, img_size=image_size, reward=reward)
+            demos = sample_demo_filenames(folder=demo_dir,n_samples=n)
+            train_dataset = process_demo_files_iterative(folder=demo_dir, file_list=demos, encoder=encoder, img_size=image_size, reward=reward, encoder_batch_size=384)
         else:
+            demos = sample_loaded_pkls(folder=demo_dir, n_samples=n, seed=seed)
             train_dataset = demos_to_pixel_dataset(demos=demos, num_stack=num_stack, img_size=image_size, reward=reward)
     else:
+        demos = sample_loaded_pkls(folder=demo_dir, n_samples=n, seed=seed)
         train_dataset = demos_to_dataset(demos, reward=reward)
 
     return env, env, train_dataset, None
@@ -391,14 +322,16 @@ def convert(obs, forward_fn=None, pretrain=False):
         return convert_obs_pixel(obs)
 
 
-def convert_obs_pixel(obs, encoder):
+def convert_obs_pixel(obs, encoder=None, pending=False):
     """
     Konvertiert eine Observation in das Dict-Format für PixelMultiplexer:
     - pixels: obs["rgb_cabine"], uint8
     - state: Low-Dim Vektor aus policy[:3] und stone
     """
-    if encoder is not None:
-        return convert_obs_feature(obs, encoder.forward)
+    if pending:
+        return convert_obs_feature_pending(obs)
+    elif encoder is not None:
+        return convert_obs_feature(obs, encoder)
     
     state = obs["policy"].flatten()[:3]
     pixel = obs["camera"]["rgb"]
@@ -410,22 +343,39 @@ def convert_obs_pixel(obs, encoder):
     }
 
 
-def convert_obs_feature(obs, forward_fn):
-    """
-    Konvertiert Observation in Feature-Dict für Encoder:
-    - pixels: Feature-Vektor
-    - state: obs["policy"][:3]
-    """
-    # Nur erster RGB-Kanal, um 4D Input zu gewährleisten
-    pixel_img = obs["camera"]["rgb"][..., 0]  # Shape: (H, W, 3)
+def convert_obs_feature_pending(obs):
+    state = obs["policy"].flatten()[:3]
+    pixel = obs["camera"]["rgb"]
+    # pixel = (pixel * 255).clip(0, 255).astype(np.uint8)
+
+    if pixel.shape[-1] == 1:
+        pixel = pixel[..., 0]  # jetzt (H,W,3)
+
+    return {
+        "state": state.astype(np.float32),
+        "pixels": pixel
+    }
+
+
+
+def convert_obs_feature(obs, encoder):
+    # RGB-Bild extrahieren
+    pixel_img = obs["camera"]["rgb"]  # (H,W,3,1) oder ähnlich
+
+    # Letzte Dimension entfernen, falls vorhanden
+    if pixel_img.shape[-1] == 1:
+        pixel_img = pixel_img[..., 0]  # jetzt (H,W,3)
+
+    # Optional: sicherstellen, dass dtype float32
     pixel_img = pixel_img.astype(np.float32)
-    x_input = np.expand_dims(pixel_img, axis=0)  # Batch-Dim
 
-    pixels = forward_fn(x_input)
-    pixels = np.array(pixels)
-
+    # Policy-Zustand
     state = np.array(obs["policy"].flatten()[:3], dtype=np.float32)
-    return {"state": state, "pixels": pixels}
+
+    # Encoder-Forward direkt auf RGB-HWC
+    pixels = encoder.forward(pixel_img)  # Feature-Vektor
+
+    return {"state": state, "pixels": pixels[0]}
 
 
 def flatten_field(x):
@@ -434,9 +384,6 @@ def flatten_field(x):
     if hasattr(x, "detach"):
         x = x.detach().cpu().numpy()
     return np.asarray(x, dtype=np.float32).ravel() 
-
-
-
 
 
 def sample_batch(dataset, batch_size):
